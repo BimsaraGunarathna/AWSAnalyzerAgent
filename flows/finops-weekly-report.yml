@@ -1,0 +1,201 @@
+# CloudSentinel Weekly Report Generation Flow
+# T025 [US1] Implementation
+#
+# Purpose: Generate AI-powered weekly FinOps report from stored data
+# Constitution Principle III: Cost Guardrails ($50/month via LiteLLM)
+# Constitution Principle VI: Reads from persisted data, not live fetches
+#
+# Schedule: Weekly on Monday at 8 AM UTC
+
+id: finops-weekly-report
+namespace: cloudsentinel.finops
+
+description: |
+  Weekly FinOps report generation using AI analysis.
+  Queries historical data from PostgreSQL and generates insights via LiteLLM.
+  Report is saved to database and uploaded to Open WebUI.
+
+labels:
+  team: finops
+  priority: p1
+  user-story: US1
+
+# Schedule trigger - Monday at 8 AM UTC
+triggers:
+  - id: weekly-schedule
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "0 8 * * 1"
+    timezone: UTC
+
+inputs:
+  - id: account_filter
+    type: STRING
+    required: false
+    description: Optional account ID to filter report (empty for all accounts)
+
+  - id: model_override
+    type: STRING
+    required: false
+    description: Optional model alias override (for US2 testing)
+
+variables:
+  scripts_dir: /app/scripts
+  output_dir: /tmp/finops
+  config_dir: /app/config
+
+tasks:
+  # ============================================================================
+  # Task 1: Query historical data from PostgreSQL
+  # ============================================================================
+  - id: query-history
+    type: io.kestra.plugin.scripts.python.Script
+    docker:
+      image: python:3.11-slim
+    beforeCommands:
+      - pip install psycopg2-binary>=2.9.9 --quiet
+    script: |
+      {{ read('scripts/db_helper.py') }}
+      {{ read('scripts/query_history.py') }}
+    args:
+      - --query
+      - context
+      - --account-id
+      - "{{ inputs.account_filter | default('') }}"
+      - --output
+      - "{{ vars.output_dir }}/context.json"
+    env:
+      POSTGRES_HOST: "{{ vars.postgres_host | default('kestra-postgres') }}"
+      POSTGRES_PORT: "{{ vars.postgres_port | default('5432') }}"
+      POSTGRES_USER: "{{ secret('POSTGRES_USER') }}"
+      POSTGRES_PASSWORD: "{{ secret('POSTGRES_PASSWORD') }}"
+      FINOPS_DB: "{{ vars.finops_db | default('finops_data') }}"
+      ORGANIZATION_NAME: "{{ vars.organization_name | default('CloudSentinel') }}"
+    outputFiles:
+      - "{{ vars.output_dir }}/context.json"
+    timeout: PT5M
+
+  # ============================================================================
+  # Task 2: Generate AI report via LiteLLM
+  # ============================================================================
+  - id: generate-report
+    type: io.kestra.plugin.scripts.python.Script
+    dependsOn:
+      - query-history
+    docker:
+      image: python:3.11-slim
+    beforeCommands:
+      - pip install requests>=2.31.0 --quiet
+    inputFiles:
+      context.json: "{{ outputs['query-history'].outputFiles['{{ vars.output_dir }}/context.json'] }}"
+      weekly-report.md: "{{ read('config/prompts/weekly-report.md') }}"
+    script: |
+      {{ read('scripts/generate_report.py') }}
+    args:
+      - --context-file
+      - context.json
+      - --model-override
+      - "{{ inputs.model_override | default('') }}"
+      - --output
+      - "{{ vars.output_dir }}/report.md"
+      - --output-metadata
+      - "{{ vars.output_dir }}/report-metadata.json"
+    env:
+      LITELLM_URL: "{{ vars.litellm_url | default('http://litellm:4000') }}"
+      COST_ANALYZER_MODEL: "{{ vars.cost_analyzer_model | default('cost-analyzer') }}"
+      PROMPTS_DIR: /tmp
+    outputFiles:
+      - "{{ vars.output_dir }}/report.md"
+      - "{{ vars.output_dir }}/report-metadata.json"
+    allowFailure: false
+    timeout: PT5M
+
+  # ============================================================================
+  # Task 3: Publish report (save to DB + upload to Open WebUI)
+  # ============================================================================
+  - id: publish-report
+    type: io.kestra.plugin.scripts.python.Script
+    dependsOn:
+      - generate-report
+    docker:
+      image: python:3.11-slim
+    beforeCommands:
+      - pip install psycopg2-binary>=2.9.9 requests>=2.31.0 --quiet
+    inputFiles:
+      report.md: "{{ outputs['generate-report'].outputFiles['{{ vars.output_dir }}/report.md'] }}"
+      report-metadata.json: "{{ outputs['generate-report'].outputFiles['{{ vars.output_dir }}/report-metadata.json'] }}"
+    script: |
+      {{ read('scripts/db_helper.py') }}
+      {{ read('scripts/publish_to_webui.py') }}
+    args:
+      - --report-file
+      - report.md
+      - --metadata-file
+      - report-metadata.json
+      - --output
+      - "{{ vars.output_dir }}/publish-result.json"
+    env:
+      POSTGRES_HOST: "{{ vars.postgres_host | default('kestra-postgres') }}"
+      POSTGRES_PORT: "{{ vars.postgres_port | default('5432') }}"
+      POSTGRES_USER: "{{ secret('POSTGRES_USER') }}"
+      POSTGRES_PASSWORD: "{{ secret('POSTGRES_PASSWORD') }}"
+      FINOPS_DB: "{{ vars.finops_db | default('finops_data') }}"
+      OPENWEBUI_URL: "{{ vars.openwebui_url | default('http://open-webui:8080') }}"
+      OPENWEBUI_API_KEY: "{{ secret('OPENWEBUI_API_KEY') | default('') }}"
+    outputFiles:
+      - "{{ vars.output_dir }}/publish-result.json"
+    timeout: PT5M
+
+  # ============================================================================
+  # Task 4: Log completion with report summary
+  # ============================================================================
+  - id: log-completion
+    type: io.kestra.plugin.core.log.Log
+    dependsOn:
+      - publish-report
+    level: INFO
+    message: |
+      Weekly report generated and published successfully!
+
+      Report Date: {{ now() | dateFormat("yyyy-MM-dd") }}
+      Model Used: {{ outputs['generate-report'].vars.model_used | default('unknown') }}
+      Report ID: {{ outputs['publish-report'].vars.report_id | default('N/A') }}
+      WebUI URL: {{ outputs['publish-report'].vars.webui_url | default('N/A') }}
+
+      Execution: {{ execution.id }}
+
+# ============================================================================
+# Error handling with graceful degradation
+# ============================================================================
+errors:
+  - id: handle-ai-failure
+    type: io.kestra.plugin.core.flow.If
+    condition: "{{ error.taskId == 'generate-report' }}"
+    then:
+      - id: log-ai-failure
+        type: io.kestra.plugin.core.log.Log
+        level: WARN
+        message: |
+          AI report generation failed - this may be due to budget cap.
+          The data ingestion was still successful.
+          Error: {{ error.message | default('Unknown') }}
+
+          Check LiteLLM budget status and retry manually if needed.
+
+  - id: notify-failure
+    type: io.kestra.plugin.core.log.Log
+    level: ERROR
+    message: |
+      Weekly report generation FAILED!
+      Flow: {{ flow.id }}
+      Execution: {{ execution.id }}
+      Failed Task: {{ error.taskId | default('unknown') }}
+      Error: {{ error.message | default('Unknown error') }}
+
+# ============================================================================
+# Retry configuration (limited for AI calls due to budget)
+# ============================================================================
+retry:
+  type: constant
+  maxAttempt: 2
+  interval: PT2M
+  warningOnRetry: true

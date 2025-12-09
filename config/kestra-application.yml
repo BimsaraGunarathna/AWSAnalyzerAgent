@@ -1,0 +1,83 @@
+# Kestra Application Configuration for CloudSentinel
+# This file is mounted into the Kestra container
+
+kestra:
+  # Server configuration
+  server:
+    # Disable basic auth for local development
+    basic-auth:
+      enabled: false
+
+    # Access logs
+    access-log:
+      enabled: true
+      format: combined
+
+  # Task defaults
+  tasks:
+    defaults:
+      # Default timeout for tasks (10 minutes)
+      timeout: PT10M
+
+      # Retry configuration
+      retry:
+        type: constant
+        maxAttempt: 3
+        interval: PT30S
+
+  # Logging configuration
+  logging:
+    level:
+      io.kestra: INFO
+      org.kestra: INFO
+
+    # Log format
+    format: "[%d{yyyy-MM-dd HH:mm:ss}] [%level] %logger{36} - %msg%n"
+
+  # Plugin configuration
+  plugins:
+    # Python script execution
+    scripts:
+      python:
+        # Use Python 3.11
+        docker-image: python:3.11-slim
+
+        # Default pip packages for all Python tasks
+        pip-packages:
+          - boto3>=1.34.0
+          - psycopg2-binary>=2.9.9
+          - requests>=2.31.0
+
+  # Variables available to all flows
+  variables:
+    # Environment-based configuration
+    env: "{{ envs.ENV | default('development') }}"
+
+    # Database connection
+    postgres_host: "{{ envs.POSTGRES_HOST | default('kestra-postgres') }}"
+    finops_db: "{{ envs.FINOPS_DB | default('finops_data') }}"
+
+    # LiteLLM endpoint
+    litellm_url: "http://litellm:4000"
+
+    # Open WebUI endpoint
+    openwebui_url: "http://open-webui:8080"
+
+  # Execution configuration
+  executions:
+    # Keep execution logs for 30 days
+    ttl: P30D
+
+  # Repository configuration (flows are loaded from mounted directory)
+  repository:
+    type: postgres
+
+  # Queue configuration
+  queue:
+    type: postgres
+
+  # Storage configuration
+  storage:
+    type: local
+    local:
+      base-path: /app/storage

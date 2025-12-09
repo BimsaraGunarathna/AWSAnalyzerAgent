@@ -1,0 +1,63 @@
+# LiteLLM Configuration for CloudSentinel
+# Constitution Principle III: Cost Guardrails - $50/month budget cap
+
+model_list:
+  # Primary model for cost analysis (Claude)
+  - model_name: cost-analyzer
+    litellm_params:
+      model: claude-3-5-sonnet-20241022
+      api_key: os.environ/ANTHROPIC_API_KEY
+    model_info:
+      max_tokens: 4096
+      description: "Primary model for FinOps cost analysis"
+
+  # Fallback model (GPT-4o-mini - cheaper)
+  - model_name: cost-analyzer-fallback
+    litellm_params:
+      model: gpt-4o-mini
+      api_key: os.environ/OPENAI_API_KEY
+    model_info:
+      max_tokens: 4096
+      description: "Fallback model when primary unavailable"
+
+  # Alternative: GPT-4 for comparison (US2 - model swap testing)
+  - model_name: cost-analyzer-gpt
+    litellm_params:
+      model: gpt-4o
+      api_key: os.environ/OPENAI_API_KEY
+    model_info:
+      max_tokens: 4096
+      description: "GPT-4 alternative for model comparison"
+
+# General settings
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL
+
+# LiteLLM-specific settings
+litellm_settings:
+  # Constitution Principle III: Hard budget cap
+  max_budget: 50.00
+  budget_duration: monthly
+
+  # Retry configuration
+  num_retries: 2
+  request_timeout: 120
+
+  # Logging
+  set_verbose: false
+  json_logs: true
+
+# Router settings for failover
+router_settings:
+  # Use cost-based routing to prefer cheaper models
+  routing_strategy: cost-based-routing
+
+  # Fallback chain: if primary fails, try fallback
+  fallbacks:
+    - cost-analyzer: [cost-analyzer-fallback]
+    - cost-analyzer-gpt: [cost-analyzer-fallback]
+
+  # Retry settings
+  retry_after: 5
+  allowed_fails: 2

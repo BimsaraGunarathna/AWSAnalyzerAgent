@@ -1,0 +1,47 @@
+# Git
+.git/
+.gitignore
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# Terraform (not needed in Docker)
+terraform/
+*.tf
+*.tfstate*
+
+# Documentation (not needed in runtime containers)
+docs/
+specs/
+*.md
+!README.md
+
+# Environment files (injected at runtime)
+.env
+.env.*
+
+# Test files
+tests/
+.pytest_cache/
+.coverage
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# Secrets
+*.pem
+*.key
+credentials.json

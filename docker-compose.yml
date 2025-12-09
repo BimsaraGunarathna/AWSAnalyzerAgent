@@ -1,0 +1,150 @@
+# CloudSentinel Docker Compose Stack
+# Constitution Principle II: Single-file deployment
+# All services defined in this one file
+
+version: "3.8"
+
+services:
+  # ============================================================================
+  # PostgreSQL - Shared database for Kestra state and FinOps business data
+  # ============================================================================
+  kestra-postgres:
+    image: postgres:15-alpine
+    container_name: kestra-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-kestra}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-kestra}
+    volumes:
+      # Persistent data volume
+      - kestra_db_data:/var/lib/postgresql/data
+      # Database initialization script (creates finops_data database)
+      - ./postgres-init/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-kestra}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - cloudsentinel
+
+  # ============================================================================
+  # Kestra - Workflow Orchestrator (Constitution Principle V)
+  # ============================================================================
+  kestra:
+    image: kestra/kestra:latest
+    container_name: kestra
+    restart: unless-stopped
+    depends_on:
+      kestra-postgres:
+        condition: service_healthy
+    environment:
+      KESTRA_CONFIGURATION: |
+        datasources:
+          postgres:
+            url: jdbc:postgresql://kestra-postgres:5432/${POSTGRES_DB:-kestra}
+            driverClassName: org.postgresql.Driver
+            username: ${POSTGRES_USER:-kestra}
+            password: ${POSTGRES_PASSWORD}
+        kestra:
+          repository:
+            type: postgres
+          queue:
+            type: postgres
+          storage:
+            type: local
+            local:
+              base-path: /app/storage
+          server:
+            basic-auth:
+              enabled: false
+    volumes:
+      # Kestra internal storage
+      - kestra_storage:/app/storage
+      # Mount flows directory for auto-loading
+      - ./flows:/app/flows:ro
+      # Mount Python scripts
+      - ./scripts:/app/scripts:ro
+      # Mount config files
+      - ./config:/app/config:ro
+    ports:
+      - "8080:8080"
+      - "8081:8081"
+    command: server standalone
+    networks:
+      - cloudsentinel
+
+  # ============================================================================
+  # LiteLLM - AI Proxy with Budget Control (Constitution Principle III)
+  # ============================================================================
+  litellm:
+    image: ghcr.io/berriai/litellm:main-latest
+    container_name: litellm
+    restart: unless-stopped
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-kestra}:${POSTGRES_PASSWORD}@kestra-postgres:5432/${POSTGRES_DB:-kestra}
+    volumes:
+      - ./config/litellm-config.yaml:/app/config.yaml:ro
+    ports:
+      - "4000:4000"
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    depends_on:
+      kestra-postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:4000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    networks:
+      - cloudsentinel
+
+  # ============================================================================
+  # Open WebUI - Chat Interface for Reports (Constitution Principle V)
+  # ============================================================================
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: open-webui
+    restart: unless-stopped
+    environment:
+      WEBUI_SECRET_KEY: ${OPENWEBUI_SECRET_KEY}
+      # Connect to LiteLLM as the OpenAI-compatible backend
+      OPENAI_API_BASE_URL: http://litellm:4000/v1
+      OPENAI_API_KEY: ${LITELLM_MASTER_KEY}
+      # Enable document upload and RAG
+      ENABLE_RAG_WEB_SEARCH: "false"
+      ENABLE_RAG_LOCAL_WEB_FETCH: "false"
+      RAG_EMBEDDING_ENGINE: "openai"
+    volumes:
+      - openwebui_data:/app/backend/data
+    ports:
+      - "3000:8080"
+    depends_on:
+      - litellm
+    networks:
+      - cloudsentinel
+
+# ============================================================================
+# Volumes - Persistent data storage
+# ============================================================================
+volumes:
+  kestra_db_data:
+    name: kestra_db_data
+  kestra_storage:
+    name: kestra_storage
+  openwebui_data:
+    name: openwebui_data
+
+# ============================================================================
+# Networks
+# ============================================================================
+networks:
+  cloudsentinel:
+    name: cloudsentinel
+    driver: bridge

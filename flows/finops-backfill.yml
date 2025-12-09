@@ -1,0 +1,380 @@
+# CloudSentinel Backfill Report Generation Flow
+# T026 [US2] Implementation
+#
+# Purpose: Regenerate historical reports with different AI models
+# Constitution Principle VI: Model Agnosticism - reports regenerable from stored data
+#
+# Trigger: Manual only (no schedule)
+
+id: finops-backfill
+namespace: cloudsentinel.finops
+
+description: |
+  Backfill flow for regenerating historical FinOps reports.
+  Allows swapping AI models and regenerating reports from stored DB data.
+
+  Use Cases:
+  - Test a new AI model on historical data
+  - Regenerate reports after prompt improvements
+  - Compare outputs between different models
+
+labels:
+  team: finops
+  priority: p2
+  user-story: US2
+
+# No scheduled trigger - manual execution only
+triggers: []
+
+inputs:
+  - id: start_date
+    type: STRING
+    required: true
+    description: Start date for historical data (YYYY-MM-DD)
+
+  - id: end_date
+    type: STRING
+    required: true
+    description: End date for historical data (YYYY-MM-DD)
+
+  - id: model_override
+    type: STRING
+    required: true
+    defaults: "cost-analyzer-gpt"
+    description: |
+      Model alias to use for report generation.
+      Available options: cost-analyzer, cost-analyzer-gpt, cost-analyzer-fallback
+
+  - id: account_filter
+    type: STRING
+    required: false
+    description: Optional account ID filter (empty for all accounts)
+
+  - id: skip_webui
+    type: BOOLEAN
+    defaults: false
+    description: Skip uploading to Open WebUI (only save to DB)
+
+variables:
+  scripts_dir: /app/scripts
+  output_dir: /tmp/finops-backfill
+
+tasks:
+  # ============================================================================
+  # Task 1: Validate inputs
+  # ============================================================================
+  - id: validate-inputs
+    type: io.kestra.plugin.scripts.shell.Commands
+    commands:
+      - |
+        echo "=== Backfill Parameters ==="
+        echo "Start Date: {{ inputs.start_date }}"
+        echo "End Date: {{ inputs.end_date }}"
+        echo "Model Override: {{ inputs.model_override }}"
+        echo "Account Filter: {{ inputs.account_filter | default('all accounts') }}"
+        echo "Skip WebUI: {{ inputs.skip_webui }}"
+        echo "=========================="
+
+        # Validate date format
+        if ! date -d "{{ inputs.start_date }}" >/dev/null 2>&1; then
+          echo "ERROR: Invalid start_date format. Use YYYY-MM-DD"
+          exit 1
+        fi
+
+        if ! date -d "{{ inputs.end_date }}" >/dev/null 2>&1; then
+          echo "ERROR: Invalid end_date format. Use YYYY-MM-DD"
+          exit 1
+        fi
+
+        echo "Date validation passed"
+
+  # ============================================================================
+  # Task 2: Query historical data for date range
+  # ============================================================================
+  - id: query-historical
+    type: io.kestra.plugin.scripts.python.Script
+    dependsOn:
+      - validate-inputs
+    docker:
+      image: python:3.11-slim
+    beforeCommands:
+      - pip install psycopg2-binary>=2.9.9 --quiet
+    script: |
+      import json
+      import os
+      import sys
+      from datetime import datetime
+      from decimal import Decimal
+
+      # Custom encoder for Decimal
+      class DecimalEncoder(json.JSONEncoder):
+          def default(self, obj):
+              if isinstance(obj, Decimal):
+                  return float(obj)
+              return super().default(obj)
+
+      {{ read('scripts/db_helper.py') }}
+
+      # Query for specific date range (backfill mode)
+      def query_backfill_context(start_date, end_date, account_id=None):
+          conn = None
+          try:
+              conn = get_connection()
+              cursor = conn.cursor()
+
+              # Get cost data for the date range
+              sql = """
+                  SELECT
+                      account_id,
+                      scan_date,
+                      total_spend,
+                      raw_response
+                  FROM cost_snapshots
+                  WHERE scan_date BETWEEN %s AND %s
+              """
+              params = [start_date, end_date]
+
+              if account_id:
+                  sql += " AND account_id = %s"
+                  params.append(account_id)
+
+              sql += " ORDER BY scan_date, account_id"
+
+              cursor.execute(sql, params)
+              cost_rows = cursor.fetchall()
+
+              # Get waste metrics for the date range
+              sql_waste = """
+                  SELECT
+                      account_id,
+                      scan_date,
+                      resource_type,
+                      COUNT(*) as count,
+                      SUM(COALESCE(estimated_monthly_cost, 0)) as total_cost
+                  FROM waste_metrics
+                  WHERE scan_date BETWEEN %s AND %s
+              """
+              params_waste = [start_date, end_date]
+
+              if account_id:
+                  sql_waste += " AND account_id = %s"
+                  params_waste.append(account_id)
+
+              sql_waste += " GROUP BY account_id, scan_date, resource_type"
+
+              cursor.execute(sql_waste, params_waste)
+              waste_rows = cursor.fetchall()
+
+              cursor.close()
+
+              # Build context
+              accounts_data = {}
+              total_spend = 0.0
+
+              for row in cost_rows:
+                  acc_id = row[0]
+                  if acc_id not in accounts_data:
+                      accounts_data[acc_id] = {'total_spend': 0.0, 'days': []}
+                  accounts_data[acc_id]['total_spend'] += float(row[2])
+                  accounts_data[acc_id]['days'].append({
+                      'date': str(row[1]),
+                      'spend': float(row[2])
+                  })
+                  total_spend += float(row[2])
+
+              # Waste summary
+              waste_summary = {}
+              total_waste_cost = 0.0
+              for row in waste_rows:
+                  rtype = row[2]
+                  if rtype not in waste_summary:
+                      waste_summary[rtype] = {'count': 0, 'cost': 0.0}
+                  waste_summary[rtype]['count'] += row[3]
+                  waste_summary[rtype]['cost'] += float(row[4])
+                  total_waste_cost += float(row[4])
+
+              return {
+                  'backfill_mode': True,
+                  'period': {
+                      'start': start_date,
+                      'end': end_date
+                  },
+                  'accounts': [
+                      {'account_id': k, 'total_spend': v['total_spend'], 'daily': v['days']}
+                      for k, v in accounts_data.items()
+                  ],
+                  'total_spend': total_spend,
+                  'waste_metrics': {
+                      'by_type': waste_summary,
+                      'estimated_monthly_savings': total_waste_cost
+                  },
+                  'generated_at': datetime.utcnow().isoformat(),
+                  'organization': os.environ.get('ORGANIZATION_NAME', 'CloudSentinel')
+              }
+
+          except Exception as e:
+              print(f"Error querying backfill data: {e}")
+              return {'error': str(e)}
+          finally:
+              if conn:
+                  conn.close()
+
+      # Execute
+      context = query_backfill_context(
+          "{{ inputs.start_date }}",
+          "{{ inputs.end_date }}",
+          "{{ inputs.account_filter | default('') }}" or None
+      )
+
+      with open("{{ vars.output_dir }}/backfill-context.json", "w") as f:
+          json.dump(context, f, indent=2, cls=DecimalEncoder)
+
+      print(f"Backfill context generated: {len(context.get('accounts', []))} accounts")
+      print(f"Total spend in period: ${context.get('total_spend', 0):,.2f}")
+    env:
+      POSTGRES_HOST: "{{ vars.postgres_host | default('kestra-postgres') }}"
+      POSTGRES_PORT: "{{ vars.postgres_port | default('5432') }}"
+      POSTGRES_USER: "{{ secret('POSTGRES_USER') }}"
+      POSTGRES_PASSWORD: "{{ secret('POSTGRES_PASSWORD') }}"
+      FINOPS_DB: "{{ vars.finops_db | default('finops_data') }}"
+      ORGANIZATION_NAME: "{{ vars.organization_name | default('CloudSentinel') }}"
+    outputFiles:
+      - "{{ vars.output_dir }}/backfill-context.json"
+    timeout: PT5M
+
+  # ============================================================================
+  # Task 3: Generate report with specified model
+  # ============================================================================
+  - id: generate-backfill-report
+    type: io.kestra.plugin.scripts.python.Script
+    dependsOn:
+      - query-historical
+    docker:
+      image: python:3.11-slim
+    beforeCommands:
+      - pip install requests>=2.31.0 --quiet
+    inputFiles:
+      context.json: "{{ outputs['query-historical'].outputFiles['{{ vars.output_dir }}/backfill-context.json'] }}"
+      weekly-report.md: "{{ read('config/prompts/weekly-report.md') }}"
+    script: |
+      {{ read('scripts/generate_report.py') }}
+    args:
+      - --context-file
+      - context.json
+      - --model-override
+      - "{{ inputs.model_override }}"
+      - --output
+      - "{{ vars.output_dir }}/backfill-report.md"
+      - --output-metadata
+      - "{{ vars.output_dir }}/backfill-metadata.json"
+    env:
+      LITELLM_URL: "{{ vars.litellm_url | default('http://litellm:4000') }}"
+      PROMPTS_DIR: /tmp
+    outputFiles:
+      - "{{ vars.output_dir }}/backfill-report.md"
+      - "{{ vars.output_dir }}/backfill-metadata.json"
+    timeout: PT5M
+
+  # ============================================================================
+  # Task 4: Save backfill report (preserves original)
+  # ============================================================================
+  - id: save-backfill-report
+    type: io.kestra.plugin.scripts.python.Script
+    dependsOn:
+      - generate-backfill-report
+    docker:
+      image: python:3.11-slim
+    beforeCommands:
+      - pip install psycopg2-binary>=2.9.9 requests>=2.31.0 --quiet
+    inputFiles:
+      report.md: "{{ outputs['generate-backfill-report'].outputFiles['{{ vars.output_dir }}/backfill-report.md'] }}"
+      metadata.json: "{{ outputs['generate-backfill-report'].outputFiles['{{ vars.output_dir }}/backfill-metadata.json'] }}"
+    script: |
+      import json
+      from datetime import datetime
+
+      {{ read('scripts/db_helper.py') }}
+
+      # Load report and metadata
+      with open("report.md", "r") as f:
+          markdown = f.read()
+
+      with open("metadata.json", "r") as f:
+          metadata = json.load(f)
+
+      # Save to database (new record, preserves originals)
+      report_id = save_analysis_report(
+          report_date=datetime.utcnow().strftime('%Y-%m-%d'),
+          period_start="{{ inputs.start_date }}",
+          period_end="{{ inputs.end_date }}",
+          model_used="{{ inputs.model_override }}",
+          markdown=markdown,
+          prompt_hash=metadata.get('prompt_hash')
+      )
+
+      print(f"Backfill report saved with ID: {report_id}")
+      print(f"Model used: {{ inputs.model_override }}")
+      print(f"Period: {{ inputs.start_date }} to {{ inputs.end_date }}")
+
+      # Output result
+      result = {
+          'report_id': report_id,
+          'model_used': "{{ inputs.model_override }}",
+          'period_start': "{{ inputs.start_date }}",
+          'period_end': "{{ inputs.end_date }}",
+          'success': report_id is not None
+      }
+
+      with open("{{ vars.output_dir }}/save-result.json", "w") as f:
+          json.dump(result, f, indent=2)
+    env:
+      POSTGRES_HOST: "{{ vars.postgres_host | default('kestra-postgres') }}"
+      POSTGRES_PORT: "{{ vars.postgres_port | default('5432') }}"
+      POSTGRES_USER: "{{ secret('POSTGRES_USER') }}"
+      POSTGRES_PASSWORD: "{{ secret('POSTGRES_PASSWORD') }}"
+      FINOPS_DB: "{{ vars.finops_db | default('finops_data') }}"
+    outputFiles:
+      - "{{ vars.output_dir }}/save-result.json"
+    timeout: PT2M
+
+  # ============================================================================
+  # Task 5: Log completion
+  # ============================================================================
+  - id: log-completion
+    type: io.kestra.plugin.core.log.Log
+    dependsOn:
+      - save-backfill-report
+    level: INFO
+    message: |
+      ============================================
+      Backfill Report Generation Complete!
+      ============================================
+      Period: {{ inputs.start_date }} to {{ inputs.end_date }}
+      Model Used: {{ inputs.model_override }}
+      Report ID: {{ outputs['save-backfill-report'].vars.report_id | default('N/A') }}
+
+      The backfill report has been saved to the database.
+      Original reports for this period are preserved.
+
+      Execution ID: {{ execution.id }}
+      ============================================
+
+# ============================================================================
+# Error handling
+# ============================================================================
+errors:
+  - id: notify-failure
+    type: io.kestra.plugin.core.log.Log
+    level: ERROR
+    message: |
+      Backfill report generation FAILED!
+
+      Parameters:
+        Start Date: {{ inputs.start_date }}
+        End Date: {{ inputs.end_date }}
+        Model: {{ inputs.model_override }}
+
+      Error: {{ error.message | default('Unknown error') }}
+      Failed Task: {{ error.taskId | default('unknown') }}
+
+      Please check that historical data exists for the specified period.
