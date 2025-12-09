@@ -1,0 +1,243 @@
+# LiteLLM API Contract
+# Request/response schemas for AI report generation
+
+openapi: 3.0.3
+info:
+  title: CloudSentinel LiteLLM API Contract
+  version: 1.0.0
+  description: |
+    Defines the contract between CloudSentinel Python scripts and the LiteLLM proxy.
+    All AI calls MUST go through this interface per Constitution Principle III.
+
+servers:
+  - url: http://litellm:4000
+    description: LiteLLM proxy (internal Docker network)
+
+paths:
+  /chat/completions:
+    post:
+      operationId: generateCostReport
+      summary: Generate weekly cost comparison report
+      description: |
+        Sends cost comparison data to the configured model and receives
+        a Markdown-formatted analysis report.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChatCompletionRequest'
+            example:
+              model: cost-analyzer
+              messages:
+                - role: system
+                  content: |
+                    You are a FinOps analyst. Generate a clear, actionable weekly cost report
+                    in Markdown format. Include:
+                    1. Executive Summary (3 bullets max)
+                    2. Week-over-Week Comparison Table
+                    3. Top 3 Cost Drivers
+                    4. Waste/Hygiene Issues Found
+                    5. Recommended Actions
+                - role: user
+                  content: |
+                    Analyze this AWS cost data:
+
+                    Current Week (2025-12-02 to 2025-12-09):
+                    - Account 123456789012 (prod): $12,345.67
+                    - Account 234567890123 (dev): $2,345.67
+
+                    Previous Week (2025-11-25 to 2025-12-02):
+                    - Account 123456789012 (prod): $11,234.56
+                    - Account 234567890123 (dev): $2,567.89
+
+                    Waste Detected:
+                    - 3 unused EC2 instances (~$450/mo)
+                    - 12 unattached EBS volumes (~$120/mo)
+              max_tokens: 2048
+              temperature: 0.3
+      responses:
+        '200':
+          description: Successful report generation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatCompletionResponse'
+        '402':
+          description: Budget exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BudgetExceededError'
+        '503':
+          description: Model unavailable (fallback may apply)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModelUnavailableError'
+
+  /budget/info:
+    get:
+      operationId: getBudgetInfo
+      summary: Get current budget status
+      description: Check remaining budget before making requests
+      responses:
+        '200':
+          description: Budget information
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BudgetInfo'
+
+components:
+  schemas:
+    ChatCompletionRequest:
+      type: object
+      required:
+        - model
+        - messages
+      properties:
+        model:
+          type: string
+          description: Model alias from litellm-config.yaml
+          enum:
+            - cost-analyzer
+            - cost-analyzer-fallback
+          example: cost-analyzer
+        messages:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/Message'
+        max_tokens:
+          type: integer
+          minimum: 100
+          maximum: 4096
+          default: 2048
+        temperature:
+          type: number
+          minimum: 0
+          maximum: 2
+          default: 0.3
+          description: Lower values for more deterministic reports
+        user:
+          type: string
+          description: User identifier for tracking (optional)
+
+    Message:
+      type: object
+      required:
+        - role
+        - content
+      properties:
+        role:
+          type: string
+          enum:
+            - system
+            - user
+            - assistant
+        content:
+          type: string
+          minLength: 1
+
+    ChatCompletionResponse:
+      type: object
+      properties:
+        id:
+          type: string
+          example: chatcmpl-abc123
+        object:
+          type: string
+          enum: [chat.completion]
+        created:
+          type: integer
+          description: Unix timestamp
+        model:
+          type: string
+          description: Actual model used (may differ from requested if fallback)
+          example: claude-3-5-sonnet-20241022
+        choices:
+          type: array
+          items:
+            type: object
+            properties:
+              index:
+                type: integer
+              message:
+                $ref: '#/components/schemas/Message'
+              finish_reason:
+                type: string
+                enum: [stop, length, content_filter]
+        usage:
+          type: object
+          properties:
+            prompt_tokens:
+              type: integer
+            completion_tokens:
+              type: integer
+            total_tokens:
+              type: integer
+
+    BudgetInfo:
+      type: object
+      properties:
+        max_budget:
+          type: number
+          description: Monthly budget limit in USD
+          example: 50.00
+        current_spend:
+          type: number
+          description: Current month spend in USD
+          example: 23.45
+        remaining:
+          type: number
+          description: Remaining budget
+          example: 26.55
+        budget_duration:
+          type: string
+          enum: [daily, weekly, monthly]
+        reset_at:
+          type: string
+          format: date-time
+          description: When budget resets
+
+    BudgetExceededError:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            message:
+              type: string
+              example: "Budget exceeded. Limit: $50.00, Spent: $50.12"
+            type:
+              type: string
+              enum: [budget_exceeded]
+            code:
+              type: string
+              example: budget_exceeded
+
+    ModelUnavailableError:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            message:
+              type: string
+              example: "Model claude-3-5-sonnet unavailable. Fallback to gpt-4o-mini."
+            type:
+              type: string
+              enum: [model_unavailable]
+            fallback_model:
+              type: string
+              example: gpt-4o-mini
+
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      description: LiteLLM master key
+
+security:
+  - BearerAuth: []

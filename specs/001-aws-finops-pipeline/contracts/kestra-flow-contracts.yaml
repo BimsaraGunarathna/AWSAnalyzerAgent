@@ -1,0 +1,317 @@
+# Kestra Flow Contracts
+# Defines inputs, outputs, and inter-task data contracts for CloudSentinel flows
+
+---
+# Flow: finops-daily-ingest
+finops-daily-ingest:
+  description: Daily AWS cost and waste data ingestion
+  namespace: cloudsentinel
+
+  inputs: []  # No inputs - runs on schedule
+
+  tasks:
+    fetch_costs:
+      description: Fetch cost data from AWS Cost Explorer API
+      outputs:
+        cost_data:
+          type: object
+          required: true
+          properties:
+            accounts:
+              type: array
+              items:
+                type: object
+                properties:
+                  account_id:
+                    type: string
+                    pattern: '^\d{12}$'
+                  account_name:
+                    type: string
+                  total_spend:
+                    type: number
+                    minimum: 0
+                  currency:
+                    type: string
+                    default: USD
+                  services:
+                    type: object
+                    additionalProperties:
+                      type: number
+                  raw_response:
+                    type: object
+            scan_date:
+              type: string
+              format: date
+            errors:
+              type: array
+              items:
+                type: object
+                properties:
+                  account_id:
+                    type: string
+                  error:
+                    type: string
+
+    fetch_waste:
+      description: Fetch waste metrics from EC2/RDS APIs
+      outputs:
+        waste_data:
+          type: object
+          required: true
+          properties:
+            metrics:
+              type: array
+              items:
+                type: object
+                properties:
+                  account_id:
+                    type: string
+                  resource_type:
+                    type: string
+                    enum:
+                      - unused_ec2
+                      - unattached_ebs
+                      - idle_rds
+                      - stale_snapshot
+                      - unused_eip
+                      - idle_nat_gateway
+                  resource_id:
+                    type: string
+                  resource_name:
+                    type: string
+                  estimated_waste:
+                    type: number
+                  raw_response:
+                    type: object
+            scan_date:
+              type: string
+              format: date
+
+    store_to_db:
+      description: Upsert cost and waste data to PostgreSQL
+      inputs:
+        cost_data:
+          $ref: '#/finops-daily-ingest/tasks/fetch_costs/outputs/cost_data'
+        waste_data:
+          $ref: '#/finops-daily-ingest/tasks/fetch_waste/outputs/waste_data'
+      outputs:
+        result:
+          type: object
+          properties:
+            costs_inserted:
+              type: integer
+            costs_updated:
+              type: integer
+            waste_inserted:
+              type: integer
+            success:
+              type: boolean
+
+---
+# Flow: finops-weekly-report
+finops-weekly-report:
+  description: Generate weekly cost comparison report
+  namespace: cloudsentinel
+
+  inputs: []  # No inputs - runs on schedule
+
+  tasks:
+    query_history:
+      description: Query current and previous week data from DB
+      outputs:
+        comparison_data:
+          type: object
+          required: true
+          properties:
+            current_week:
+              type: object
+              properties:
+                start_date:
+                  type: string
+                  format: date
+                end_date:
+                  type: string
+                  format: date
+                accounts:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      account_id:
+                        type: string
+                      account_name:
+                        type: string
+                      total_spend:
+                        type: number
+                      services:
+                        type: object
+            previous_week:
+              type: object
+              properties:
+                start_date:
+                  type: string
+                  format: date
+                end_date:
+                  type: string
+                  format: date
+                accounts:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      account_id:
+                        type: string
+                      total_spend:
+                        type: number
+            waste_summary:
+              type: array
+              items:
+                type: object
+                properties:
+                  account_id:
+                    type: string
+                  resource_type:
+                    type: string
+                  count:
+                    type: integer
+                  total_waste:
+                    type: number
+
+    generate_report:
+      description: Send data to LiteLLM and generate Markdown report
+      inputs:
+        comparison_data:
+          $ref: '#/finops-weekly-report/tasks/query_history/outputs/comparison_data'
+      outputs:
+        report:
+          type: object
+          required: true
+          properties:
+            markdown:
+              type: string
+              minLength: 100
+            model_used:
+              type: string
+            prompt_hash:
+              type: string
+              pattern: '^[a-f0-9]{64}$'
+            generation_time_ms:
+              type: integer
+
+    store_report:
+      description: Persist generated report to analysis_reports table
+      inputs:
+        report:
+          $ref: '#/finops-weekly-report/tasks/generate_report/outputs/report'
+      outputs:
+        report_id:
+          type: string
+          format: uuid
+
+    publish_to_webui:
+      description: Upload report to Open WebUI
+      inputs:
+        report:
+          $ref: '#/finops-weekly-report/tasks/generate_report/outputs/report'
+      outputs:
+        webui_response:
+          type: object
+          properties:
+            file_id:
+              type: string
+            collection:
+              type: string
+            success:
+              type: boolean
+
+---
+# Flow: finops-backfill
+finops-backfill:
+  description: Regenerate reports from historical data with different model
+  namespace: cloudsentinel
+
+  inputs:
+    start_date:
+      type: string
+      format: date
+      required: true
+      description: Start of period to regenerate
+    end_date:
+      type: string
+      format: date
+      required: true
+      description: End of period to regenerate
+    model_override:
+      type: string
+      required: false
+      description: LiteLLM model name to use instead of default
+
+  tasks:
+    validate_inputs:
+      description: Ensure date range is valid and data exists
+      outputs:
+        validation:
+          type: object
+          properties:
+            valid:
+              type: boolean
+            records_found:
+              type: integer
+            error:
+              type: string
+
+    query_historical:
+      description: Fetch all data for specified date range
+      inputs:
+        start_date:
+          type: string
+          format: date
+        end_date:
+          type: string
+          format: date
+      outputs:
+        historical_data:
+          type: object
+          properties:
+            periods:
+              type: array
+              items:
+                type: object
+                properties:
+                  week_start:
+                    type: string
+                    format: date
+                  week_end:
+                    type: string
+                    format: date
+                  accounts:
+                    type: array
+
+    regenerate_reports:
+      description: Generate new reports for each period
+      inputs:
+        historical_data:
+          $ref: '#/finops-backfill/tasks/query_historical/outputs/historical_data'
+        model_override:
+          type: string
+      outputs:
+        results:
+          type: array
+          items:
+            type: object
+            properties:
+              period_start:
+                type: string
+                format: date
+              period_end:
+                type: string
+                format: date
+              report_id:
+                type: string
+                format: uuid
+              model_used:
+                type: string
+              success:
+                type: boolean
+              error:
+                type: string
