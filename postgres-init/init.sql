@@ -174,3 +174,30 @@ DO $$
 BEGIN
     RAISE NOTICE 'CloudSentinel finops_data database initialized successfully';
 END $$;
+
+-- ============================================================================
+-- DATABASE: litellm (for LiteLLM Proxy internal tables)
+-- LiteLLM manages its own schema via Prisma migrations
+-- ============================================================================
+
+-- Switch back to default database to create litellm database
+\c postgres
+
+-- Create litellm database
+CREATE DATABASE litellm;
+
+-- Grant full access to kestra user for litellm database
+GRANT ALL PRIVILEGES ON DATABASE litellm TO kestra;
+
+-- Connect to litellm database and set up permissions
+\c litellm
+
+-- Grant schema permissions so LiteLLM can create its tables
+GRANT ALL ON SCHEMA public TO kestra;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO kestra;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO kestra;
+
+DO $$
+BEGIN
+    RAISE NOTICE 'LiteLLM database created successfully';
+END $$;

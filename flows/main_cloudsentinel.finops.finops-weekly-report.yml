@@ -51,18 +51,19 @@ tasks:
     type: io.kestra.plugin.scripts.python.Script
     docker:
       image: python:3.11-slim
+      networkMode: cloudsentinel
     beforeCommands:
       - pip install psycopg2-binary>=2.9.9 --quiet
     script: |
       {{ read('scripts/db_helper.py') }}
       {{ read('scripts/query_history.py') }}
-    args:
-      - --query
-      - context
-      - --account-id
-      - "{{ inputs.account_filter | default('') }}"
-      - --output
-      - "{{ vars.output_dir }}/context.json"
+
+      # Direct invocation since args don't work with inline scripts
+      import sys
+      sys.argv = ['query_history.py', '--query', 'context', '--output', 'context.json']
+      if '{{ inputs.account_filter | default("") }}':
+          sys.argv.extend(['--account-id', '{{ inputs.account_filter }}'])
+      main()
     env:
       POSTGRES_HOST: "{{ vars.postgres_host | default('kestra-postgres') }}"
       POSTGRES_PORT: "{{ vars.postgres_port | default('5432') }}"
@@ -71,7 +72,7 @@ tasks:
       FINOPS_DB: "{{ vars.finops_db | default('finops_data') }}"
       ORGANIZATION_NAME: "{{ vars.organization_name | default('CloudSentinel') }}"
     outputFiles:
-      - "{{ vars.output_dir }}/context.json"
+      - context.json
     timeout: PT5M
 
   # ============================================================================
@@ -83,29 +84,26 @@ tasks:
       - query-history
     docker:
       image: python:3.11-slim
+      networkMode: cloudsentinel
     beforeCommands:
       - pip install requests>=2.31.0 --quiet
     inputFiles:
-      context.json: "{{ outputs['query-history'].outputFiles['{{ vars.output_dir }}/context.json'] }}"
-      weekly-report.md: "{{ read('config/prompts/weekly-report.md') }}"
+      context.json: "{{ outputs['query-history'].outputFiles['context.json'] }}"
+      weekly-report.md: "{{ read('prompts/weekly-report.md') }}"
     script: |
       {{ read('scripts/generate_report.py') }}
-    args:
-      - --context-file
-      - context.json
-      - --model-override
-      - "{{ inputs.model_override | default('') }}"
-      - --output
-      - "{{ vars.output_dir }}/report.md"
-      - --output-metadata
-      - "{{ vars.output_dir }}/report-metadata.json"
     env:
       LITELLM_URL: "{{ vars.litellm_url | default('http://litellm:4000') }}"
+      LITELLM_API_KEY: "{{ secret('LITELLM_MASTER_KEY') }}"
       COST_ANALYZER_MODEL: "{{ vars.cost_analyzer_model | default('cost-analyzer') }}"
       PROMPTS_DIR: /tmp
+      CONTEXT_FILE: context.json
+      MODEL_OVERRIDE: "{{ inputs.model_override | default('') }}"
+      OUTPUT_FILE: report.md
+      OUTPUT_METADATA: report-metadata.json
     outputFiles:
-      - "{{ vars.output_dir }}/report.md"
-      - "{{ vars.output_dir }}/report-metadata.json"
+      - report.md
+      - report-metadata.json
     allowFailure: false
     timeout: PT5M
 
@@ -118,22 +116,22 @@ tasks:
       - generate-report
     docker:
       image: python:3.11-slim
+      networkMode: cloudsentinel
     beforeCommands:
       - pip install psycopg2-binary>=2.9.9 requests>=2.31.0 --quiet
     inputFiles:
-      report.md: "{{ outputs['generate-report'].outputFiles['{{ vars.output_dir }}/report.md'] }}"
-      report-metadata.json: "{{ outputs['generate-report'].outputFiles['{{ vars.output_dir }}/report-metadata.json'] }}"
+      report.md: "{{ outputs['generate-report'].outputFiles['report.md'] }}"
+      report-metadata.json: "{{ outputs['generate-report'].outputFiles['report-metadata.json'] }}"
     script: |
       {{ read('scripts/db_helper.py') }}
       {{ read('scripts/publish_to_webui.py') }}
-    args:
-      - --report-file
-      - report.md
-      - --metadata-file
-      - report-metadata.json
-      - --output
-      - "{{ vars.output_dir }}/publish-result.json"
+
+      # Direct invocation since args don't work with inline scripts
+      import sys
+      sys.argv = ['publish_to_webui.py', '--report-file', 'report.md', '--metadata-file', 'report-metadata.json', '--output', 'publish-result.json']
+      main()
     env:
+      KESTRA_INLINE_EXECUTION: "true"
       POSTGRES_HOST: "{{ vars.postgres_host | default('kestra-postgres') }}"
       POSTGRES_PORT: "{{ vars.postgres_port | default('5432') }}"
       POSTGRES_USER: "{{ secret('POSTGRES_USER') }}"
@@ -142,7 +140,7 @@ tasks:
       OPENWEBUI_URL: "{{ vars.openwebui_url | default('http://open-webui:8080') }}"
       OPENWEBUI_API_KEY: "{{ secret('OPENWEBUI_API_KEY') | default('') }}"
     outputFiles:
-      - "{{ vars.output_dir }}/publish-result.json"
+      - publish-result.json
     timeout: PT5M
 
   # ============================================================================
@@ -167,20 +165,6 @@ tasks:
 # Error handling with graceful degradation
 # ============================================================================
 errors:
-  - id: handle-ai-failure
-    type: io.kestra.plugin.core.flow.If
-    condition: "{{ error.taskId == 'generate-report' }}"
-    then:
-      - id: log-ai-failure
-        type: io.kestra.plugin.core.log.Log
-        level: WARN
-        message: |
-          AI report generation failed - this may be due to budget cap.
-          The data ingestion was still successful.
-          Error: {{ error.message | default('Unknown') }}
-
-          Check LiteLLM budget status and retry manually if needed.
-
   - id: notify-failure
     type: io.kestra.plugin.core.log.Log
     level: ERROR
@@ -188,8 +172,11 @@ errors:
       Weekly report generation FAILED!
       Flow: {{ flow.id }}
       Execution: {{ execution.id }}
-      Failed Task: {{ error.taskId | default('unknown') }}
-      Error: {{ error.message | default('Unknown error') }}
+      Failed Task: {{ errorTaskId | default('unknown') }}
+      Error: {{ errorMessage | default('Unknown error') }}
+
+      If this was an AI generation failure (generate-report task),
+      check LiteLLM budget status and retry manually if needed.
 
 # ============================================================================
 # Retry configuration (limited for AI calls due to budget)

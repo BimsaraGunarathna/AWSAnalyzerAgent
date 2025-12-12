@@ -16,7 +16,7 @@
 │ account_name        │   │   │ resource_type       │   │
 │ total_spend         │   │   │ resource_id         │   │
 │ currency            │   │   │ resource_name       │   │
-│ services_json       │   │   │ estimated_waste     │   │
+│ services_json       │   │   │ estimated_monthly_cost     │   │
 │ raw_response        │   │   │ raw_response        │   │
 │ created_at          │   │   │ created_at          │   │
 │ updated_at          │   │   └─────────────────────┘   │
@@ -96,7 +96,7 @@
 | `resource_type` | VARCHAR(50) | NOT NULL | Type of waste |
 | `resource_id` | VARCHAR(255) | NOT NULL | AWS resource identifier |
 | `resource_name` | VARCHAR(255) | | Human-readable name/tag |
-| `estimated_waste` | DECIMAL(10,2) | | Monthly cost if unchanged |
+| `estimated_monthly_cost` | DECIMAL(10,2) | | Monthly cost if unchanged |
 | `raw_response` | JSONB | NOT NULL | Full AWS API response |
 | `created_at` | TIMESTAMP | DEFAULT NOW() | Record creation time |
 
@@ -115,7 +115,7 @@
 
 **Validation Rules**:
 - `resource_type` must be one of the defined values
-- `estimated_waste` must be >= 0 when provided
+- `estimated_monthly_cost` must be >= 0 when provided
 
 ---
 
@@ -189,7 +189,7 @@ CREATE TABLE waste_metrics (
     resource_type   VARCHAR(50) NOT NULL,
     resource_id     VARCHAR(255) NOT NULL,
     resource_name   VARCHAR(255),
-    estimated_waste DECIMAL(10,2) CHECK (estimated_waste >= 0),
+    estimated_monthly_cost DECIMAL(10,2) CHECK (estimated_monthly_cost >= 0),
     raw_response    JSONB NOT NULL,
     created_at      TIMESTAMP DEFAULT NOW(),
 
@@ -285,7 +285,7 @@ SELECT
     account_id,
     resource_type,
     COUNT(*) as resource_count,
-    SUM(estimated_waste) as total_monthly_waste
+    SUM(estimated_monthly_cost) as total_monthly_waste
 FROM waste_metrics
 WHERE scan_date = CURRENT_DATE
 GROUP BY account_id, resource_type

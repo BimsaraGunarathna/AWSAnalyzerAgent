@@ -35,6 +35,7 @@ def get_config() -> dict:
     """Load configuration from environment variables."""
     return {
         'litellm_url': os.environ.get('LITELLM_URL', 'http://litellm:4000'),
+        'litellm_api_key': os.environ.get('LITELLM_API_KEY', ''),
         'model': os.environ.get('COST_ANALYZER_MODEL', 'cost-analyzer'),
         'max_tokens': int(os.environ.get('MAX_TOKENS', '4096')),
         'temperature': float(os.environ.get('TEMPERATURE', '0.3')),
@@ -126,11 +127,17 @@ def call_litellm(
 
     logger.info(f"Calling LiteLLM: model={model}, url={url}")
 
+    # Build headers with optional API key authentication
+    headers = {'Content-Type': 'application/json'}
+    api_key = config.get('litellm_api_key', '')
+    if api_key:
+        headers['Authorization'] = f'Bearer {api_key}'
+
     try:
         response = requests.post(
             url,
             json=payload,
-            headers={'Content-Type': 'application/json'},
+            headers=headers,
             timeout=120  # 2 minute timeout
         )
 
@@ -345,36 +352,42 @@ def main():
 
     args = parser.parse_args()
 
+    # Support environment variables as fallback (for Kestra inline scripts)
+    context_file = args.context_file or os.environ.get('CONTEXT_FILE', 'context.json')
+    model_override = args.model_override or os.environ.get('MODEL_OVERRIDE', '') or None
+    output_file = args.output if args.output != '-' else os.environ.get('OUTPUT_FILE', '-')
+    output_metadata = args.output_metadata or os.environ.get('OUTPUT_METADATA', '')
+
     # Load context
-    if args.context_file:
+    if context_file:
         try:
-            with open(args.context_file, 'r') as f:
+            with open(context_file, 'r') as f:
                 context = json.load(f)
-            logger.info(f"Loaded context from {args.context_file}")
+            logger.info(f"Loaded context from {context_file}")
         except Exception as e:
-            logger.error(f"Failed to load context file: {e}")
+            logger.error(f"Failed to load context file '{context_file}': {e}")
             sys.exit(1)
     else:
-        logger.error("--context-file is required")
+        logger.error("--context-file or CONTEXT_FILE is required")
         sys.exit(1)
 
     # Generate report
     result = generate_weekly_report(
         context=context,
-        model_override=args.model_override
+        model_override=model_override
     )
 
     # Output markdown
     if result['markdown']:
-        if args.output == '-':
+        if output_file == '-':
             print(result['markdown'])
         else:
-            with open(args.output, 'w') as f:
+            with open(output_file, 'w') as f:
                 f.write(result['markdown'])
-            logger.info(f"Report written to {args.output}")
+            logger.info(f"Report written to {output_file}")
 
     # Output metadata
-    if args.output_metadata:
+    if output_metadata:
         metadata = {
             'success': result['success'],
             'report_date': result['report_date'],
@@ -384,9 +397,9 @@ def main():
             'error': result.get('error'),
             'warning': result.get('warning')
         }
-        with open(args.output_metadata, 'w') as f:
+        with open(output_metadata, 'w') as f:
             json.dump(metadata, f, indent=2)
-        logger.info(f"Metadata written to {args.output_metadata}")
+        logger.info(f"Metadata written to {output_metadata}")
 
     # Exit with error if report generation failed completely
     if not result['success'] and not result['markdown']:

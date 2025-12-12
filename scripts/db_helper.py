@@ -15,6 +15,7 @@ Usage:
 """
 
 import os
+import sys
 import json
 import logging
 from datetime import date, datetime, timedelta
@@ -331,8 +332,12 @@ def save_waste_metric(
         bool: True if successful
     """
     valid_types = [
+        # Original types
         "unused_ec2", "unattached_ebs", "idle_rds",
-        "stale_snapshot", "unused_eip", "idle_nat_gateway"
+        "stale_snapshot", "unused_eip", "idle_nat_gateway",
+        # Types from fetch_waste_metrics.py
+        "ec2_stopped_instance", "ebs_unattached_volume",
+        "ec2_unused_eip", "ebs_old_snapshot"
     ]
     if resource_type not in valid_types:
         logger.error(f"Invalid resource_type: {resource_type}. Must be one of {valid_types}")
@@ -341,14 +346,14 @@ def save_waste_metric(
     query = sql.SQL("""
         INSERT INTO waste_metrics
             (scan_date, account_id, resource_type, resource_id, resource_name,
-             estimated_waste, raw_response)
+             estimated_monthly_cost, raw_response)
         VALUES
             (%(scan_date)s, %(account_id)s, %(resource_type)s, %(resource_id)s,
-             %(resource_name)s, %(estimated_waste)s, %(raw_response)s)
+             %(resource_name)s, %(estimated_monthly_cost)s, %(raw_response)s)
         ON CONFLICT (scan_date, account_id, resource_type, resource_id)
         DO UPDATE SET
             resource_name = EXCLUDED.resource_name,
-            estimated_waste = EXCLUDED.estimated_waste,
+            estimated_monthly_cost = EXCLUDED.estimated_monthly_cost,
             raw_response = EXCLUDED.raw_response
         RETURNING id
     """)
@@ -362,7 +367,7 @@ def save_waste_metric(
                     "resource_type": resource_type,
                     "resource_id": resource_id,
                     "resource_name": resource_name,
-                    "estimated_waste": Decimal(str(estimated_waste)) if estimated_waste else None,
+                    "estimated_monthly_cost": Decimal(str(estimated_waste)) if estimated_waste else None,
                     "raw_response": Json(data)
                 })
                 result = cur.fetchone()
@@ -391,7 +396,7 @@ def get_waste_summary(scan_date: Optional[date] = None) -> list[dict]:
             account_id,
             resource_type,
             COUNT(*) as resource_count,
-            SUM(estimated_waste) as total_waste
+            SUM(estimated_monthly_cost) as total_waste
         FROM waste_metrics
         WHERE scan_date = %(scan_date)s
         GROUP BY account_id, resource_type
@@ -449,7 +454,7 @@ def save_analysis_report(
     query = sql.SQL("""
         INSERT INTO analysis_reports
             (report_date, period_start, period_end, model_used,
-             prompt_hash, markdown_report, generation_time_ms)
+             prompt_hash, report_markdown, generation_time_ms)
         VALUES
             (%(report_date)s, %(period_start)s, %(period_end)s, %(model_used)s,
              %(prompt_hash)s, %(markdown)s, %(generation_time_ms)s)
@@ -497,7 +502,7 @@ def get_reports(
         SELECT
             id, report_date, period_start, period_end,
             model_used, prompt_hash, generation_time_ms, created_at,
-            LENGTH(markdown_report) as report_length
+            LENGTH(report_markdown) as report_length
         FROM analysis_reports
         WHERE 1=1
     """
@@ -580,9 +585,9 @@ def health_check() -> dict:
 # CLI for testing
 # ============================================================================
 
-if __name__ == "__main__":
-    import sys
-
+# Only run health check when executed directly (not when concatenated with other scripts)
+# This check prevents premature sys.exit() when used as part of a larger script
+def _run_standalone_health_check():
     print("CloudSentinel DB Helper - Health Check")
     print("=" * 40)
 
@@ -593,4 +598,9 @@ if __name__ == "__main__":
     if status['stats']:
         print(f"Stats: {json.dumps(status['stats'], indent=2)}")
 
-    sys.exit(0 if status['healthy'] else 1)
+    return 0 if status['healthy'] else 1
+
+
+# When running this file directly from command line, use: python db_helper.py --run-health-check
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "--run-health-check":
+    sys.exit(_run_standalone_health_check())

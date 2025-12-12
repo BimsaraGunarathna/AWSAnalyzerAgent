@@ -35,8 +35,8 @@ def get_config() -> dict:
     """Load configuration from environment variables."""
     return {
         'external_id': os.environ.get('AWS_EXTERNAL_ID', ''),
-        'auditor_role_name': os.environ.get('AUDITOR_ROLE_NAME', 'KestraAuditorRole'),
-        'member_account_ids': os.environ.get('MEMBER_ACCOUNT_IDS', '').split(','),
+        'auditor_role_name': os.environ.get('AWS_ASSUME_ROLE_NAME', 'KestraAuditorRole'),
+        'member_account_ids': os.environ.get('AWS_MEMBER_ACCOUNT_IDS', '').split(','),
         'regions': os.environ.get('AWS_REGIONS', 'us-east-1,us-west-2,eu-west-1').split(','),
         'stopped_instance_days': int(os.environ.get('STOPPED_INSTANCE_DAYS', '7')),
     }
@@ -477,18 +477,25 @@ def main():
 
     args = parser.parse_args()
 
-    regions = args.regions.split(',') if args.regions else None
+    # Support environment variables for Kestra inline script execution
+    output_path = os.environ.get('OUTPUT_PATH', args.output or '-')
+    regions_str = os.environ.get('REGIONS', args.regions or '')
+    regions = regions_str.split(',') if regions_str else None
 
     results = fetch_all_accounts(regions=regions)
 
     output = json.dumps(results, indent=2, default=str)
 
-    if args.output == '-':
+    if output_path == '-':
         print(output)
     else:
-        with open(args.output, 'w') as f:
+        # Ensure directory exists (if path has a directory component)
+        parent_dir = os.path.dirname(output_path)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+        with open(output_path, 'w') as f:
             f.write(output)
-        logger.info(f"Results written to {args.output}")
+        logger.info(f"Results written to {output_path}")
 
     # Exit with error if any account failed
     if any(not r['success'] for r in results):

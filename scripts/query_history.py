@@ -16,12 +16,22 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 
 # Import db_helper functions
-from db_helper import (
-    get_historical_trend,
-    get_comparison_data,
-    get_connection,
-    health_check,
-)
+# When running inline (Kestra concatenates scripts), functions are already defined
+# When running as standalone module, import normally
+try:
+    # Check if functions are already defined (inline concatenation mode)
+    get_historical_trend
+    get_comparison_data
+    get_connection
+    health_check
+except NameError:
+    # Functions not defined, import from module
+    from db_helper import (
+        get_historical_trend,
+        get_comparison_data,
+        get_connection,
+        health_check,
+    )
 
 # Configure logging
 logging.basicConfig(
@@ -83,77 +93,76 @@ def get_waste_summary(days: int = 7, account_id: str = None) -> dict:
     Returns:
         Waste metrics summary
     """
-    conn = None
     try:
-        conn = get_connection()
-        cursor = conn.cursor()
+        with get_connection() as conn:
+            cursor = conn.cursor()
 
-        # Build query
-        sql = """
-            SELECT
-                resource_type,
-                COUNT(*) as count,
-                COALESCE(SUM(estimated_monthly_cost), 0) as total_estimated_cost
-            FROM waste_metrics
-            WHERE scan_date >= CURRENT_DATE - INTERVAL '%s days'
-        """
-        params = [days]
+            # Build query
+            sql = """
+                SELECT
+                    resource_type,
+                    COUNT(*) as count,
+                    COALESCE(SUM(estimated_monthly_cost), 0) as total_estimated_cost
+                FROM waste_metrics
+                WHERE scan_date >= CURRENT_DATE - INTERVAL '%s days'
+            """
+            params = [days]
 
-        if account_id:
-            sql += " AND account_id = %s"
-            params.append(account_id)
+            if account_id:
+                sql += " AND account_id = %s"
+                params.append(account_id)
 
-        sql += " GROUP BY resource_type ORDER BY total_estimated_cost DESC"
+            sql += " GROUP BY resource_type ORDER BY total_estimated_cost DESC"
 
-        cursor.execute(sql, params)
-        rows = cursor.fetchall()
+            cursor.execute(sql, params)
+            rows = cursor.fetchall()
 
-        by_type = {}
-        total_items = 0
-        total_savings = 0.0
+            by_type = {}
+            total_items = 0
+            total_savings = 0.0
 
-        for row in rows:
-            resource_type = row[0]
-            count = row[1]
-            estimated_cost = float(row[2])
+            for row in rows:
+                resource_type = row[0]
+                count = row[1]
+                estimated_cost = float(row[2])
 
-            by_type[resource_type] = {
-                'count': count,
-                'estimated_monthly_cost': estimated_cost
+                by_type[resource_type] = {
+                    'count': count,
+                    'estimated_monthly_cost': estimated_cost
+                }
+                total_items += count
+                total_savings += estimated_cost
+
+            # Get detailed waste items for the most recent scan
+            cursor.execute("""
+                SELECT DISTINCT ON (resource_type, resource_id)
+                    resource_type, resource_id, region, recommendation, estimated_monthly_cost
+                FROM waste_metrics
+                WHERE scan_date >= CURRENT_DATE - INTERVAL '1 day'
+                ORDER BY resource_type, resource_id, scan_date DESC
+                LIMIT 50
+            """)
+            recent_items = cursor.fetchall()
+
+            items = []
+            for row in recent_items:
+                items.append({
+                    'resource_type': row[0],
+                    'resource_id': row[1],
+                    'region': row[2],
+                    'recommendation': row[3],
+                    'estimated_monthly_cost': float(row[4]) if row[4] else 0
+                })
+
+            cursor.close()
+
+            return {
+                'period_days': days,
+                'total_items': total_items,
+                'estimated_monthly_savings': round(total_savings, 2),
+                'by_type': by_type,
+                'recent_items': items
             }
-            total_items += count
-            total_savings += estimated_cost
-
-        # Get detailed waste items for the most recent scan
-        cursor.execute("""
-            SELECT DISTINCT ON (resource_type, resource_id)
-                resource_type, resource_id, region, recommendation, estimated_monthly_cost
-            FROM waste_metrics
-            WHERE scan_date >= CURRENT_DATE - INTERVAL '1 day'
-            ORDER BY resource_type, resource_id, scan_date DESC
-            LIMIT 50
-        """)
-        recent_items = cursor.fetchall()
-
-        items = []
-        for row in recent_items:
-            items.append({
-                'resource_type': row[0],
-                'resource_id': row[1],
-                'region': row[2],
-                'recommendation': row[3],
-                'estimated_monthly_cost': float(row[4]) if row[4] else 0
-            })
-
-        cursor.close()
-
-        return {
-            'period_days': days,
-            'total_items': total_items,
-            'estimated_monthly_savings': round(total_savings, 2),
-            'by_type': by_type,
-            'recent_items': items
-        }
 
     except Exception as e:
         logger.error(f"Failed to get waste summary: {e}")
@@ -165,9 +174,6 @@ def get_waste_summary(days: int = 7, account_id: str = None) -> dict:
             'recent_items': [],
             'error': str(e)
         }
-    finally:
-        if conn:
-            conn.close()
 
 
 def get_service_breakdown(days: int = 7, account_id: str = None) -> dict:
@@ -181,70 +187,69 @@ def get_service_breakdown(days: int = 7, account_id: str = None) -> dict:
     Returns:
         Service breakdown from raw_response data
     """
-    conn = None
     try:
-        conn = get_connection()
-        cursor = conn.cursor()
+        with get_connection() as conn:
+            cursor = conn.cursor()
 
-        # Query raw_response JSONB for service breakdown
-        sql = """
-            SELECT
-                account_id,
-                scan_date,
-                raw_response
-            FROM cost_snapshots
-            WHERE scan_date >= CURRENT_DATE - INTERVAL '%s days'
-        """
-        params = [days]
+            # Query raw_response JSONB for service breakdown
+            sql = """
+                SELECT
+                    account_id,
+                    scan_date,
+                    raw_response
+                FROM cost_snapshots
+                WHERE scan_date >= CURRENT_DATE - INTERVAL '%s days'
+            """
+            params = [days]
 
-        if account_id:
-            sql += " AND account_id = %s"
-            params.append(account_id)
+            if account_id:
+                sql += " AND account_id = %s"
+                params.append(account_id)
 
-        sql += " ORDER BY scan_date DESC"
+            sql += " ORDER BY scan_date DESC"
 
-        cursor.execute(sql, params)
-        rows = cursor.fetchall()
+            cursor.execute(sql, params)
+            rows = cursor.fetchall()
 
-        # Aggregate service costs from raw responses
-        service_totals = {}
+            # Aggregate service costs from raw responses
+            service_totals = {}
 
-        for row in rows:
-            raw_response = row[2]
-            if not raw_response:
-                continue
+            for row in rows:
+                raw_response = row[2]
+                if not raw_response:
+                    continue
 
-            # Parse Cost Explorer response structure
-            results_by_time = raw_response.get('ResultsByTime', [])
-            for time_period in results_by_time:
-                for group in time_period.get('Groups', []):
-                    keys = group.get('Keys', [])
-                    if len(keys) >= 1:
-                        service = keys[0]  # First key is SERVICE
-                        metrics = group.get('Metrics', {})
-                        cost = float(metrics.get('UnblendedCost', {}).get('Amount', 0))
+                # Parse Cost Explorer response structure
+                results_by_time = raw_response.get('ResultsByTime', [])
+                for time_period in results_by_time:
+                    for group in time_period.get('Groups', []):
+                        keys = group.get('Keys', [])
+                        if len(keys) >= 1:
+                            service = keys[0]  # First key is SERVICE
+                            metrics = group.get('Metrics', {})
+                            cost = float(metrics.get('UnblendedCost', {}).get('Amount', 0))
 
-                        if service not in service_totals:
-                            service_totals[service] = 0.0
-                        service_totals[service] += cost
+                            if service not in service_totals:
+                                service_totals[service] = 0.0
+                            service_totals[service] += cost
 
-        cursor.close()
+            cursor.close()
 
-        # Sort by cost descending
-        sorted_services = sorted(
-            service_totals.items(),
-            key=lambda x: x[1],
-            reverse=True
-        )
+            # Sort by cost descending
+            sorted_services = sorted(
+                service_totals.items(),
+                key=lambda x: x[1],
+                reverse=True
+            )
 
-        return {
-            'period_days': days,
-            'services': [
-                {'service': s, 'total_cost': round(c, 2)}
-                for s, c in sorted_services[:20]  # Top 20 services
-            ],
-            'total': round(sum(service_totals.values()), 2)
-        }
+            return {
+                'period_days': days,
+                'services': [
+                    {'service': s, 'total_cost': round(c, 2)}
+                    for s, c in sorted_services[:20]  # Top 20 services
+                ],
+                'total': round(sum(service_totals.values()), 2)
+            }
 
     except Exception as e:
         logger.error(f"Failed to get service breakdown: {e}")
@@ -254,9 +259,6 @@ def get_service_breakdown(days: int = 7, account_id: str = None) -> dict:
             'total': 0,
             'error': str(e)
         }
-    finally:
-        if conn:
-            conn.close()
 
 
 def build_ai_context(account_id: str = None) -> dict:

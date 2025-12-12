@@ -234,6 +234,33 @@ time.sleep(1)  # 1 second delay between calls
    - Go to Kestra UI > Secrets
    - Ensure AWS_ACCESS_KEY_ID, etc. are defined
 
+### Problem: "No such file or directory" for read() function
+
+**Symptoms**: Error like `PebbleException: /app/storage/main/cloudsentinel/finops/_files/scripts/fetch_aws_costs.py (No such file or directory)`
+
+**Cause**: Kestra's `{{ read('scripts/...') }}` function reads from namespace storage, not from Docker volume mounts. Scripts must be copied to Kestra's internal storage.
+
+**Solutions**:
+
+1. **Run the sync script** (automatic on container restart):
+   ```bash
+   # From host machine
+   ./scripts/sync-namespace-files.sh
+   ```
+
+2. **Or manually copy files inside container**:
+   ```bash
+   docker exec kestra sh -c 'mkdir -p /app/storage/main/cloudsentinel/finops/_files/scripts && cp /app/scripts/*.py /app/storage/main/cloudsentinel/finops/_files/scripts/'
+   docker exec kestra sh -c 'mkdir -p /app/storage/main/cloudsentinel/finops/_files/prompts && cp /app/config/prompts/*.md /app/storage/main/cloudsentinel/finops/_files/prompts/'
+   ```
+
+3. **Or restart Kestra** (entrypoint syncs files automatically):
+   ```bash
+   docker compose restart kestra
+   ```
+
+**Note**: The `kestra-entrypoint.sh` script automatically syncs namespace files on container startup. If scripts are updated, restart Kestra or run the sync script manually.
+
 ---
 
 ## LiteLLM Issues

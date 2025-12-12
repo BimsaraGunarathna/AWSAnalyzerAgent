@@ -6,7 +6,8 @@ kestra:
   server:
     # Disable basic auth for local development
     basic-auth:
-      enabled: false
+      username: admin@kestra.io
+      password: Admin1234
 
     # Access logs
     access-log:

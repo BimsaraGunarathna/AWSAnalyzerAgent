@@ -17,8 +17,15 @@ from typing import Optional
 
 import requests
 
-# Import db_helper for report persistence
-from db_helper import save_analysis_report
+# Import db_helper functions
+# When running inline (Kestra concatenates scripts), functions are already defined
+# When running as standalone module, import normally
+try:
+    # Check if functions are already defined (inline concatenation mode)
+    save_analysis_report
+except NameError:
+    # Functions not defined, import from module
+    from db_helper import save_analysis_report
 
 # Configure logging
 logging.basicConfig(
@@ -362,5 +369,7 @@ def main():
     return result
 
 
-if __name__ == '__main__':
+# Only auto-execute when running as standalone script (not when inlined by Kestra)
+# Kestra inline scripts call main() explicitly after setting sys.argv
+if __name__ == '__main__' and not os.environ.get('KESTRA_INLINE_EXECUTION'):
     main()

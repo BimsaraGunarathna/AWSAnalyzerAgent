@@ -17,8 +17,16 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from io import StringIO
 
-# Import db_helper for database access
-from db_helper import get_connection, health_check
+# Import db_helper functions
+# When running inline (Kestra concatenates scripts), functions are already defined
+# When running as standalone module, import normally
+try:
+    # Check if functions are already defined (inline concatenation mode)
+    get_connection
+    health_check
+except NameError:
+    # Functions not defined, import from module
+    from db_helper import get_connection, health_check
 
 # Configure logging
 logging.basicConfig(
@@ -540,5 +548,7 @@ def main():
         sys.exit(1)
 
 
-if __name__ == '__main__':
+# Only auto-execute when running as standalone script (not when inlined by Kestra)
+# Kestra inline scripts call main() explicitly after setting sys.argv
+if __name__ == '__main__' and not os.environ.get('KESTRA_INLINE_EXECUTION'):
     main()

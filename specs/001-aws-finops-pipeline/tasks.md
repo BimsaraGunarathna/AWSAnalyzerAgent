@@ -21,11 +21,12 @@ docker-compose.yml
 .env.example
 postgres-init/init.sql
 
-# Kestra Flows
+# Kestra Flows (auto-synced on docker compose up)
+# File naming: main_<namespace>.<flow_id>.yml
 flows/
-├── finops-daily-ingest.yml
-├── finops-weekly-report.yml
-└── finops-backfill.yml
+├── main_cloudsentinel.finops.finops-daily-ingest.yml
+├── main_cloudsentinel.finops.finops-weekly-report.yml
+└── main_cloudsentinel.finops.finops-backfill.yml
 
 # Python Scripts
 scripts/
@@ -239,8 +240,8 @@ config/
 
 ### Manual Validation Steps
 
-- [ ] T032 Run `docker compose up -d` and verify all 4 containers start
-- [ ] T033 Verify PostgreSQL init: `docker exec -it kestra-postgres psql -U kestra -d finops_data -c '\dt'`
+- [x] T032 Run `docker compose up -d` and verify all 4 containers start
+- [x] T033 Verify PostgreSQL init: `docker exec -it kestra-postgres psql -U kestra -d finops_data -c '\dt'`
 - [ ] T034 Trigger finops-daily-ingest flow manually in Kestra UI
 - [ ] T035 Verify data persisted: `docker exec -it kestra-postgres psql -U kestra -d finops_data -c 'SELECT * FROM cost_snapshots LIMIT 5'`
 - [ ] T036 Trigger finops-weekly-report flow manually

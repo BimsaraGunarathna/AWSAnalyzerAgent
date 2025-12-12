@@ -2,8 +2,6 @@
 # Constitution Principle II: Single-file deployment
 # All services defined in this one file
 
-version: "3.8"
-
 services:
   # ============================================================================
   # PostgreSQL - Shared database for Kestra state and FinOps business data
@@ -38,10 +36,26 @@ services:
     image: kestra/kestra:latest
     container_name: kestra
     restart: unless-stopped
+    # Run as root to access Docker socket for spawning script containers
+    user: root
     depends_on:
       kestra-postgres:
         condition: service_healthy
     environment:
+      # Kestra Basic Auth credentials (via environment variables - takes precedence over config file)
+      # Format: KESTRA_ + config path with dots/hyphens replaced by underscores
+      KESTRA_SERVER_BASIC_AUTH_USERNAME: ${KESTRA_LOGIN_USER:-admin@cloudsentinel.local}
+      KESTRA_SERVER_BASIC_AUTH_PASSWORD: ${KESTRA_LOGIN_USER_PASSWORD:-admin123}
+      # Raw credentials (entrypoint script will Base64 encode for Kestra)
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_EXTERNAL_ID: ${AWS_EXTERNAL_ID:-}
+      AWS_ASSUME_ROLE_NAME: ${AWS_ASSUME_ROLE_NAME:-KestraAuditorRole}
+      AWS_MEMBER_ACCOUNT_IDS: ${AWS_MEMBER_ACCOUNT_IDS:-}
+      POSTGRES_USER: ${POSTGRES_USER:-kestra}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      OPENWEBUI_API_KEY: ${OPENWEBUI_API_KEY:-}
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-}
       KESTRA_CONFIGURATION: |
         datasources:
           postgres:
@@ -59,23 +73,40 @@ services:
             local:
               base-path: /app/storage
           server:
-            basic-auth:
-              enabled: false
+            access-log:
+              enabled: true
+          tutorialFlows:
+            enabled: false
+          secret:
+            type: env
+            env:
+              prefix: SECRET_
+        micronaut:
+          io:
+            watch:
+              enabled: true
+              paths:
+                - /app/flows
     volumes:
       # Kestra internal storage
       - kestra_storage:/app/storage
-      # Mount flows directory for auto-loading
-      - ./flows:/app/flows:ro
+      # Mount flows directory for auto-sync (writable for two-way sync)
+      - ./flows:/app/flows
       # Mount Python scripts
       - ./scripts:/app/scripts:ro
       # Mount config files
       - ./config:/app/config:ro
+      # Kestra entrypoint script for Base64 encoding secrets
+      - ./scripts/kestra-entrypoint.sh:/app/kestra-entrypoint.sh:ro
+      # Docker socket for running script tasks in sibling containers
+      - /var/run/docker.sock:/var/run/docker.sock
     ports:
       - "8080:8080"
       - "8081:8081"
-    command: server standalone
+    entrypoint: ["/bin/bash", "/app/kestra-entrypoint.sh"]
+    command: ["server", "standalone", "--flow-path=/app/flows"]
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:8080/api/v1/executions/search || exit 1"]
+      test: ["CMD-SHELL", "curl -sf http://localhost:8081/health || exit 1"]
       interval: 30s
       timeout: 10s
       retries: 5
@@ -91,24 +122,23 @@ services:
     container_name: litellm
     restart: unless-stopped
     environment:
-      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      # Authentication disabled for development - LiteLLM 1.80+ requires DATABASE_URL for master_key
+      # Re-enable when DATABASE_URL is configured: LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
       OPENAI_API_KEY: ${OPENAI_API_KEY}
-      DATABASE_URL: postgresql://${POSTGRES_USER:-kestra}:${POSTGRES_PASSWORD}@kestra-postgres:5432/${POSTGRES_DB:-kestra}
+      # Budget caps enforced via config file (max_budget in litellm-config.yaml)
+      # No DATABASE_URL = stateless mode (simpler, no Prisma migrations needed)
     volumes:
       - ./config/litellm-config.yaml:/app/config.yaml:ro
     ports:
       - "4000:4000"
     command: ["--config", "/app/config.yaml", "--port", "4000"]
-    depends_on:
-      kestra-postgres:
-        condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:4000/health || exit 1"]
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:4000/health/liveliness', timeout=5)\""]
       interval: 30s
       timeout: 10s
       retries: 5
-      start_period: 30s
+      start_period: 45s
     networks:
       - cloudsentinel
 

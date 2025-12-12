@@ -19,12 +19,19 @@ labels:
   priority: p1
   user-story: US1
 
-# Schedule trigger - daily at 2 AM UTC
+# Triggers
 triggers:
+  # Schedule trigger - daily at 2 AM UTC
   - id: daily-schedule
     type: io.kestra.plugin.core.trigger.Schedule
     cron: "0 2 * * *"
     timezone: UTC
+
+  # Webhook trigger - allows triggering via HTTP POST without auth
+  # Usage: curl -X POST http://localhost:8080/api/v1/executions/webhook/cloudsentinel.finops/finops-daily-ingest/manual-trigger
+  - id: manual-trigger
+    type: io.kestra.plugin.core.trigger.Webhook
+    key: finops-trigger-key
 
 inputs:
   - id: days_back
@@ -36,6 +43,12 @@ inputs:
     type: STRING
     defaults: "us-east-1,us-west-2,eu-west-1"
     description: Comma-separated AWS regions to scan for waste
+
+  - id: account_ids
+    type: STRING
+    defaults: ""
+    required: false
+    description: Comma-separated AWS account IDs to scan (optional - leave empty to use credentials account only)
 
 variables:
   scripts_dir: /app/scripts
@@ -51,7 +64,7 @@ tasks:
       - id: create-output-dir
         type: io.kestra.plugin.scripts.shell.Commands
         commands:
-          - mkdir -p {{ vars.output_dir }}
+          - mkdir -p /tmp/finops
 
   # ============================================================================
   # Task 2 & 3: Fetch AWS Data (parallel)
@@ -68,19 +81,16 @@ tasks:
           - pip install boto3>=1.34.0 --quiet
         script: |
           {{ read('scripts/fetch_aws_costs.py') }}
-        args:
-          - --days-back
-          - "{{ inputs.days_back }}"
-          - --output
-          - "{{ vars.output_dir }}/costs.json"
         env:
           AWS_ACCESS_KEY_ID: "{{ secret('AWS_ACCESS_KEY_ID') }}"
           AWS_SECRET_ACCESS_KEY: "{{ secret('AWS_SECRET_ACCESS_KEY') }}"
           AWS_EXTERNAL_ID: "{{ secret('AWS_EXTERNAL_ID') }}"
-          AUDITOR_ROLE_NAME: "{{ vars.auditor_role_name | default('KestraAuditorRole') }}"
-          MEMBER_ACCOUNT_IDS: "{{ vars.member_account_ids }}"
+          AWS_ASSUME_ROLE_NAME: "{{ secret('AWS_ASSUME_ROLE_NAME') }}"
+          AWS_MEMBER_ACCOUNT_IDS: "{{ inputs.account_ids }}"
+          DAYS_BACK: "{{ inputs.days_back }}"
+          OUTPUT_PATH: "costs.json"
         outputFiles:
-          - "{{ vars.output_dir }}/costs.json"
+          - costs.json
         allowFailure: false
         timeout: PT10M
 
@@ -93,20 +103,17 @@ tasks:
           - pip install boto3>=1.34.0 --quiet
         script: |
           {{ read('scripts/fetch_waste_metrics.py') }}
-        args:
-          - --regions
-          - "{{ inputs.regions }}"
-          - --output
-          - "{{ vars.output_dir }}/waste.json"
         env:
           AWS_ACCESS_KEY_ID: "{{ secret('AWS_ACCESS_KEY_ID') }}"
           AWS_SECRET_ACCESS_KEY: "{{ secret('AWS_SECRET_ACCESS_KEY') }}"
           AWS_EXTERNAL_ID: "{{ secret('AWS_EXTERNAL_ID') }}"
-          AUDITOR_ROLE_NAME: "{{ vars.auditor_role_name | default('KestraAuditorRole') }}"
-          MEMBER_ACCOUNT_IDS: "{{ vars.member_account_ids }}"
+          AWS_ASSUME_ROLE_NAME: "{{ secret('AWS_ASSUME_ROLE_NAME') }}"
+          AWS_MEMBER_ACCOUNT_IDS: "{{ inputs.account_ids }}"
           AWS_REGIONS: "{{ inputs.regions }}"
+          REGIONS: "{{ inputs.regions }}"
+          OUTPUT_PATH: "waste.json"
         outputFiles:
-          - "{{ vars.output_dir }}/waste.json"
+          - waste.json
         allowFailure: true  # Waste metrics failure shouldn't block cost storage
         timeout: PT15M
 
@@ -120,29 +127,26 @@ tasks:
       - fetch-data
     docker:
       image: python:3.11-slim
+      networkMode: cloudsentinel
     beforeCommands:
       - pip install psycopg2-binary>=2.9.9 --quiet
     inputFiles:
-      costs.json: "{{ outputs['fetch-costs'].outputFiles['{{ vars.output_dir }}/costs.json'] }}"
-      waste.json: "{{ outputs['fetch-waste'].outputFiles['{{ vars.output_dir }}/waste.json'] | default('{}') }}"
+      costs.json: "{{ outputs['fetch-costs'].outputFiles['costs.json'] | default('{}') }}"
+      waste.json: "{{ outputs['fetch-waste'].outputFiles['waste.json'] | default('{}') }}"
     script: |
       {{ read('scripts/db_helper.py') }}
       {{ read('scripts/store_metrics.py') }}
-    args:
-      - --cost-file
-      - costs.json
-      - --waste-file
-      - waste.json
-      - --output
-      - "{{ vars.output_dir }}/storage-result.json"
     env:
       POSTGRES_HOST: "{{ vars.postgres_host | default('kestra-postgres') }}"
       POSTGRES_PORT: "{{ vars.postgres_port | default('5432') }}"
       POSTGRES_USER: "{{ secret('POSTGRES_USER') }}"
       POSTGRES_PASSWORD: "{{ secret('POSTGRES_PASSWORD') }}"
       FINOPS_DB: "{{ vars.finops_db | default('finops_data') }}"
+      COST_FILE: "costs.json"
+      WASTE_FILE: "waste.json"
+      OUTPUT_PATH: "storage-result.json"
     outputFiles:
-      - "{{ vars.output_dir }}/storage-result.json"
+      - storage-result.json
     allowFailure: false
     timeout: PT5M
 

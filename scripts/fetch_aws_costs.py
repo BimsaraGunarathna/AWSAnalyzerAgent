@@ -35,8 +35,8 @@ def get_config() -> dict:
     """Load configuration from environment variables."""
     return {
         'external_id': os.environ.get('AWS_EXTERNAL_ID', ''),
-        'auditor_role_name': os.environ.get('AUDITOR_ROLE_NAME', 'KestraAuditorRole'),
-        'member_account_ids': os.environ.get('MEMBER_ACCOUNT_IDS', '').split(','),
+        'auditor_role_name': os.environ.get('AWS_ASSUME_ROLE_NAME', 'KestraAuditorRole'),
+        'member_account_ids': os.environ.get('AWS_MEMBER_ACCOUNT_IDS', '').split(','),
         'granularity': os.environ.get('COST_GRANULARITY', 'DAILY'),
         'metrics': os.environ.get('COST_METRICS', 'UnblendedCost,UsageQuantity').split(','),
     }
@@ -316,20 +316,30 @@ def main():
 
     args = parser.parse_args()
 
+    # Support environment variables for Kestra inline script execution
+    days_back = int(os.environ.get('DAYS_BACK', args.days_back or 7))
+    output_path = os.environ.get('OUTPUT_PATH', args.output or '-')
+    start_date = os.environ.get('START_DATE', args.start_date)
+    end_date = os.environ.get('END_DATE', args.end_date)
+
     results = fetch_all_accounts(
-        start_date=args.start_date,
-        end_date=args.end_date,
-        days_back=args.days_back
+        start_date=start_date if start_date else None,
+        end_date=end_date if end_date else None,
+        days_back=days_back
     )
 
     output = json.dumps(results, indent=2, default=str)
 
-    if args.output == '-':
+    if output_path == '-':
         print(output)
     else:
-        with open(args.output, 'w') as f:
+        # Ensure directory exists (if path has a directory component)
+        parent_dir = os.path.dirname(output_path)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+        with open(output_path, 'w') as f:
             f.write(output)
-        logger.info(f"Results written to {args.output}")
+        logger.info(f"Results written to {output_path}")
 
     # Exit with error if any account failed
     if any(not r['success'] for r in results):

@@ -1,0 +1,9 @@
+# Kestra Application Configuration Override
+# This file is mounted into the Kestra container to configure secrets
+
+kestra:
+  secret:
+    type: env
+    env:
+      prefix: SECRET_
+      base64: false
