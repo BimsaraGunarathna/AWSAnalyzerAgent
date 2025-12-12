@@ -108,6 +108,7 @@ tasks:
       import json
       import os
       import sys
+      import traceback
       from datetime import datetime
       from decimal import Decimal
 
@@ -122,9 +123,24 @@ tasks:
 
       # Query for specific date range (backfill mode)
       def query_backfill_context(start_date, end_date, account_id=None):
+          print(f"=== DEBUG: query_backfill_context ===")
+          print(f"start_date: '{start_date}' (type: {type(start_date)})")
+          print(f"end_date: '{end_date}' (type: {type(end_date)})")
+          print(f"account_id: '{account_id}'")
+
           try:
+              print(f"Connecting to database...")
+              print(f"POSTGRES_HOST: {os.environ.get('POSTGRES_HOST')}")
+              print(f"FINOPS_DB: {os.environ.get('FINOPS_DB')}")
+
               with get_connection() as conn:
+                  print(f"Database connection established")
                   cursor = conn.cursor()
+
+                  # First, let's check what data exists
+                  cursor.execute("SELECT COUNT(*), MIN(scan_date), MAX(scan_date) FROM cost_snapshots")
+                  count_row = cursor.fetchone()
+                  print(f"=== DB STATUS: cost_snapshots has {count_row[0]} rows, dates: {count_row[1]} to {count_row[2]} ===")
 
                   # Get cost data for the date range
                   sql = """
@@ -144,8 +160,12 @@ tasks:
 
                   sql += " ORDER BY scan_date, account_id"
 
+                  print(f"Executing cost query with params: {params}")
                   cursor.execute(sql, params)
                   cost_rows = cursor.fetchall()
+                  print(f"Cost rows returned: {len(cost_rows)}")
+                  if cost_rows:
+                      print(f"First row: account={cost_rows[0][0]}, date={cost_rows[0][1]}, spend={cost_rows[0][2]}")
 
                   # Get waste metrics for the date range
                   sql_waste = """
@@ -166,8 +186,10 @@ tasks:
 
                   sql_waste += " GROUP BY account_id, scan_date, resource_type"
 
+                  print(f"Executing waste query with params: {params_waste}")
                   cursor.execute(sql_waste, params_waste)
                   waste_rows = cursor.fetchall()
+                  print(f"Waste rows returned: {len(waste_rows)}")
 
                   cursor.close()
 
@@ -197,6 +219,8 @@ tasks:
                       waste_summary[rtype]['cost'] += float(row[4])
                       total_waste_cost += float(row[4])
 
+                  print(f"Built context: {len(accounts_data)} accounts, total_spend=${total_spend}, waste_types={len(waste_summary)}")
+
                   return {
                       'backfill_mode': True,
                       'period': {
@@ -217,8 +241,9 @@ tasks:
                   }
 
           except Exception as e:
-              print(f"Error querying backfill data: {e}")
-              return {'error': str(e)}
+              print(f"ERROR querying backfill data: {e}")
+              traceback.print_exc()
+              return {'error': str(e), 'traceback': traceback.format_exc()}
 
       # Execute
       context = query_backfill_context(
@@ -227,9 +252,15 @@ tasks:
           "{{ inputs.account_filter | default('') }}" or None
       )
 
+      # Check for errors
+      if 'error' in context:
+          print(f"=== CONTEXT ERROR: {context['error']} ===")
+
       with open("backfill-context.json", "w") as f:
           json.dump(context, f, indent=2, cls=DecimalEncoder)
 
+      print(f"=== FINAL CONTEXT ===")
+      print(json.dumps(context, indent=2, cls=DecimalEncoder)[:2000])
       print(f"Backfill context generated: {len(context.get('accounts', []))} accounts")
       print(f"Total spend in period: ${context.get('total_spend', 0):,.2f}")
     env:
@@ -290,6 +321,8 @@ tasks:
       metadata.json: "{{ outputs['generate-backfill-report'].outputFiles['backfill-metadata.json'] }}"
     script: |
       import json
+      import shutil
+      import traceback
       from datetime import datetime
 
       {{ read('scripts/db_helper.py') }}
@@ -298,30 +331,48 @@ tasks:
       with open("report.md", "r") as f:
           markdown = f.read()
 
+      print(f"=== Report Content Preview ===")
+      print(markdown[:500] + "..." if len(markdown) > 500 else markdown)
+      print(f"=== Report Length: {len(markdown)} chars ===")
+
       with open("metadata.json", "r") as f:
           metadata = json.load(f)
 
-      # Save to database (new record, preserves originals)
-      report_id = save_analysis_report(
-          report_date=datetime.utcnow().strftime('%Y-%m-%d'),
-          period_start="{{ inputs.start_date }}",
-          period_end="{{ inputs.end_date }}",
-          model_used="{{ inputs.model_override }}",
-          markdown=markdown,
-          prompt_hash=metadata.get('prompt_hash')
-      )
+      print(f"Metadata: {json.dumps(metadata, indent=2)}")
 
-      print(f"Backfill report saved with ID: {report_id}")
+      # Save to database (new record, preserves originals)
+      report_id = None
+      db_error = None
+      try:
+          report_id = save_analysis_report(
+              report_date=datetime.utcnow().strftime('%Y-%m-%d'),
+              period_start="{{ inputs.start_date }}",
+              period_end="{{ inputs.end_date }}",
+              model_used="{{ inputs.model_override }}",
+              markdown=markdown,
+              prompt_hash=metadata.get('prompt_hash')
+          )
+          print(f"Backfill report saved with ID: {report_id}")
+      except Exception as e:
+          db_error = str(e)
+          print(f"ERROR saving to database: {e}")
+          traceback.print_exc()
+
       print(f"Model used: {{ inputs.model_override }}")
       print(f"Period: {{ inputs.start_date }} to {{ inputs.end_date }}")
 
+      # Copy report.md to output for visibility
+      shutil.copy("report.md", "backfill-report-output.md")
+
       # Output result
       result = {
-          'report_id': report_id,
+          'report_id': str(report_id) if report_id else None,
           'model_used': "{{ inputs.model_override }}",
           'period_start': "{{ inputs.start_date }}",
           'period_end': "{{ inputs.end_date }}",
-          'success': report_id is not None
+          'success': report_id is not None,
+          'db_error': db_error,
+          'report_length': len(markdown)
       }
 
       with open("save-result.json", "w") as f:
@@ -334,6 +385,7 @@ tasks:
       FINOPS_DB: "{{ vars.finops_db | default('finops_data') }}"
     outputFiles:
       - save-result.json
+      - backfill-report-output.md
     timeout: PT2M
 
   # ============================================================================
